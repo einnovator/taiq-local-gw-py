@@ -41,6 +41,7 @@ def config():
             value = {**definition, "endpoint_id": endpoint_id,
                      "upstream_url": f"http://127.0.0.1:{int(os.environ['TAIQ_ENGINE_PORT'])}",
                      "upstream_health": os.environ.get("TAIQ_ENGINE_HEALTH", "/health"),
+                     "allowed_paths": [*DEFAULT_PATHS, f"endpoints/{endpoint_id}/infer"],
                      "cors_origins": [s.strip() for s in os.environ.get("TAIQ_CORS_ORIGINS", "").split(",") if s.strip()]}
         origin = urlsplit(value.get("upstream_url", ""))
         if origin.scheme != "http" or not origin.hostname or origin.username or origin.password or origin.path not in {"", "/"}:
@@ -112,6 +113,9 @@ async def proxy(path: str, request: Request):
     headers = {"content-type": request.headers.get("content-type", "application/json")}
     if native_key := os.environ.get("TAIQ_ENGINE_API_KEY"):
         headers["authorization"] = f"Bearer {native_key}"
+    elif os.environ.get("TAIQ_FORWARD_CLIENT_TOKEN", "").lower() == "true":
+        # Bundled TaIQ inference runtimes validate the same revocable token list.
+        headers["authorization"] = request.headers["authorization"]
     client = httpx.AsyncClient(timeout=120, trust_env=False)
     try:
         upstream = await client.send(client.build_request(
