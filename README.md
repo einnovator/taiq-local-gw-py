@@ -17,3 +17,8 @@ or a private Pod port and expose only this gateway over TLS.
 
 The legacy `TAIQ_BOOTSTRAP_JSON` and `TAIQ_ENGINE_PORT` settings remain valid
 for the existing DataLab chart.
+
+Set `TAIQ_GATEWAY_GRPC_PORT` to enable the gRPC listener alongside HTTP. The
+Docker image defaults to HTTP 8088 and gRPC 8089. The Bridge service in
+`proto/bridge.proto` forwards unary requests and HTTP streams through the same
+gateway token and route checks.

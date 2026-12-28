@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import hashlib
+import asyncio
 import hmac
 import json
 import os
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
@@ -75,7 +77,26 @@ def authorized(request: Request, definition: dict) -> bool:
     return False
 
 
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    task: asyncio.Task | None = None
+    port = os.environ.get("TAIQ_GATEWAY_GRPC_PORT")
+    if port:
+        from .grpc_bridge import serve
+        task = asyncio.create_task(serve(os.environ.get("TAIQ_GATEWAY_HOST", "0.0.0.0"),
+                                         int(port), int(os.environ.get("TAIQ_GATEWAY_PORT", "8088"))))
+        await asyncio.sleep(.05)
+        if task.done():
+            await task
+    try:
+        yield
+    finally:
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 origins = config().get("cors_origins") or []
 if origins:
     app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST"],
