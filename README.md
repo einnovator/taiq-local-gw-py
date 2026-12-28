@@ -1,2 +1,17 @@
-# taiq-local-gw-py
-TaIQ local Gateway Python -- Runs close to (inference) engines.
+# TaIQ local gateway (Python)
+
+This process runs beside a deployed service. It verifies TaIQ endpoint tokens
+locally and streams allowed HTTP requests to a private upstream. DataLab is the
+control plane; it need not be reachable for an existing endpoint to serve.
+
+Set `TAIQ_GATEWAY_CONFIG_FILE` to a JSON file (preferred for live token updates)
+or `TAIQ_GATEWAY_CONFIG_JSON` to JSON with `upstream_url`, `token_hashes`,
+`token_expires`, `allowed_paths`, `cors_origins`, and `upstream_health`.
+Only SHA-256 token hashes are provisioned. The public token is supplied as
+`Authorization: Bearer <token>` or `x-api-key`. If the upstream has a separate
+native key, set `TAIQ_ENGINE_API_KEY` in the gateway's private environment;
+the caller's token is never passed upstream. Keep the upstream on loopback or
+a private Pod port and expose only this gateway over TLS.
+
+The legacy `TAIQ_BOOTSTRAP_JSON` and `TAIQ_ENGINE_PORT` settings remain valid
+for the existing DataLab chart.

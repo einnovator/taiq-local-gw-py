@@ -1,0 +1,133 @@
+"""Per-endpoint token verification and streaming proxy for private services."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from threading import RLock
+from urllib.parse import urlsplit
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+
+DEFAULT_PATHS = ["v1/chat/completions", "v1/completions", "v1/embeddings",
+                 "v1/models", "v1/messages", "api/generate", "api/chat",
+                 "api/embed", "api/tags"]
+_lock = RLock()
+_cached = None
+_mtime = None
+
+
+def config():
+    """Reload an atomically replaced config file without restarting the engine."""
+    global _cached, _mtime
+    path = os.environ.get("TAIQ_GATEWAY_CONFIG_FILE")
+    with _lock:
+        stamp = Path(path).stat().st_mtime_ns if path else None
+        if _cached is not None and (not path or stamp == _mtime):
+            return _cached
+        if path:
+            value = json.loads(Path(path).read_text(encoding="utf-8"))
+        elif os.environ.get("TAIQ_GATEWAY_CONFIG_JSON"):
+            value = json.loads(os.environ["TAIQ_GATEWAY_CONFIG_JSON"])
+        else:
+            legacy = json.loads(os.environ["TAIQ_BOOTSTRAP_JSON"])
+            endpoint_id, definition = next(iter(legacy.items()))
+            value = {**definition, "endpoint_id": endpoint_id,
+                     "upstream_url": f"http://127.0.0.1:{int(os.environ['TAIQ_ENGINE_PORT'])}",
+                     "upstream_health": os.environ.get("TAIQ_ENGINE_HEALTH", "/health"),
+                     "cors_origins": [s.strip() for s in os.environ.get("TAIQ_CORS_ORIGINS", "").split(",") if s.strip()]}
+        origin = urlsplit(value.get("upstream_url", ""))
+        if origin.scheme != "http" or not origin.hostname or origin.username or origin.password or origin.path not in {"", "/"}:
+            raise ValueError("Gateway upstream must be a private HTTP origin")
+        hashes = value.get("token_hashes") or []
+        if not isinstance(hashes, list) or any(not isinstance(h, str) or len(h) != 64 or
+                                               any(c not in "0123456789abcdef" for c in h) for h in hashes):
+            raise ValueError("Gateway token hashes must be SHA-256 hex digests")
+        paths = value.get("allowed_paths") or DEFAULT_PATHS
+        if not isinstance(paths, list) or any(not isinstance(p, str) or not p or p.startswith("/") or
+                                               ".." in p or "?" in p for p in paths):
+            raise ValueError("Gateway allowed paths must be relative")
+        value["token_hashes"] = hashes
+        value["token_expires"] = value.get("token_expires") or {}
+        value["allowed_paths"] = paths
+        _cached, _mtime = value, stamp
+        return value
+
+
+def authorized(request: Request, definition: dict) -> bool:
+    header = request.headers.get("authorization", "")
+    token = header[7:] if header.lower().startswith("bearer ") else request.headers.get("x-api-key", "")
+    if not token:
+        return False
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    now = datetime.now(timezone.utc)
+    for candidate in definition["token_hashes"]:
+        if hmac.compare_digest(candidate, digest):
+            expiry = definition["token_expires"].get(candidate)
+            return not expiry or datetime.fromisoformat(expiry) > now
+    return False
+
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+origins = config().get("cors_origins") or []
+if origins:
+    app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST"],
+                       allow_headers=["Authorization", "Content-Type", "x-api-key"])
+
+
+@app.get("/health/live")
+async def live():
+    return {"status": "ok"}
+
+
+@app.get("/health/ready")
+async def ready():
+    settings = config()
+    try:
+        async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
+            response = await client.get(settings["upstream_url"].rstrip("/") + settings.get("upstream_health", "/health"))
+        if response.status_code >= 400:
+            raise HTTPException(503, "Engine is not ready")
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, "Engine is not ready") from exc
+    return {"status": "ready"}
+
+
+@app.api_route("/{path:path}", methods=["GET", "POST"])
+async def proxy(path: str, request: Request):
+    settings = config()
+    if not authorized(request, settings):
+        raise HTTPException(401, "Invalid endpoint token")
+    if path not in settings["allowed_paths"]:
+        raise HTTPException(404, "Inference route not found")
+    body = await request.body()
+    if len(body) > 10_000_000:
+        raise HTTPException(413, "Inference request exceeds 10 MB")
+    headers = {"content-type": request.headers.get("content-type", "application/json")}
+    if native_key := os.environ.get("TAIQ_ENGINE_API_KEY"):
+        headers["authorization"] = f"Bearer {native_key}"
+    client = httpx.AsyncClient(timeout=120, trust_env=False)
+    try:
+        upstream = await client.send(client.build_request(
+            request.method, settings["upstream_url"].rstrip("/") + "/" + path,
+            content=body, headers=headers), stream=True)
+    except Exception:
+        await client.aclose()
+        raise
+
+    async def stream():
+        try:
+            async for chunk in upstream.aiter_bytes():
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    return StreamingResponse(stream(), status_code=upstream.status_code,
+                             media_type=upstream.headers.get("content-type", "application/json"))
