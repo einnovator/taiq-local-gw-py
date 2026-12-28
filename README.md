@@ -10,8 +10,10 @@ or `TAIQ_GATEWAY_CONFIG_JSON` to JSON with `upstream_url`, `token_hashes`,
 Only SHA-256 token hashes are provisioned. The public token is supplied as
 `Authorization: Bearer <token>` or `x-api-key`. If the upstream has a separate
 native key, set `TAIQ_ENGINE_API_KEY` in the gateway's private environment;
-the caller's token is never passed upstream. Keep the upstream on loopback or
-a private Pod port and expose only this gateway over TLS.
+the caller's token is then replaced before the upstream request. Bundled TaIQ
+inference runtimes instead use `TAIQ_FORWARD_CLIENT_TOKEN=true` because they
+verify the same revocable token list themselves. Keep the upstream on loopback
+or a private Pod port and expose only this gateway over TLS.
 
 The legacy `TAIQ_BOOTSTRAP_JSON` and `TAIQ_ENGINE_PORT` settings remain valid
 for the existing DataLab chart.
