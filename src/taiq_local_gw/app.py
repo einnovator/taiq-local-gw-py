@@ -6,6 +6,8 @@ import asyncio
 import hmac
 import json
 import os
+import yaml
+from .tracing import TraceCapture, export_traces, trace_config
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,9 +36,12 @@ def config():
         if _cached is not None and (not path or stamp == _mtime):
             return _cached
         if path:
-            value = json.loads(Path(path).read_text(encoding="utf-8"))
+            source = Path(path).read_text(encoding="utf-8")
+            value = yaml.safe_load(source) if Path(path).suffix.lower() in {".yaml", ".yml"} else json.loads(source)
         elif os.environ.get("TAIQ_GATEWAY_CONFIG_JSON"):
             value = json.loads(os.environ["TAIQ_GATEWAY_CONFIG_JSON"])
+        elif not os.environ.get("TAIQ_BOOTSTRAP_JSON") and Path("config/config.yaml").is_file():
+            value = yaml.safe_load(Path("config/config.yaml").read_text(encoding="utf-8"))
         else:
             legacy = json.loads(os.environ["TAIQ_BOOTSTRAP_JSON"])
             endpoint_id, definition = next(iter(legacy.items()))
@@ -59,6 +64,7 @@ def config():
         value["token_hashes"] = hashes
         value["token_expires"] = value.get("token_expires") or {}
         value["allowed_paths"] = paths
+        value["traces"] = trace_config(value.get("traces"))
         _cached, _mtime = value, stamp
         return value
 
@@ -124,12 +130,21 @@ async def ready():
 @app.api_route("/{path:path}", methods=["GET", "POST"])
 async def proxy(path: str, request: Request):
     settings = config()
+    capture = TraceCapture(settings["traces"], request.method, "/" + path, request.url.query,
+                           dict(request.headers), settings.get("endpoint_id", ""))
     if not authorized(request, settings):
+        capture.finish(401, b"", error="Invalid endpoint token")
+        asyncio.create_task(export_traces(capture))
         raise HTTPException(401, "Invalid endpoint token")
     if path not in settings["allowed_paths"]:
+        capture.finish(404, b"", error="Inference route not found")
+        asyncio.create_task(export_traces(capture))
         raise HTTPException(404, "Inference route not found")
     body = await request.body()
+    capture.request_body = body
     if len(body) > 10_000_000:
+        capture.finish(413, b"", error="Inference request exceeds 10 MB")
+        asyncio.create_task(export_traces(capture))
         raise HTTPException(413, "Inference request exceeds 10 MB")
     headers = {"content-type": request.headers.get("content-type", "application/json")}
     if native_key := os.environ.get("TAIQ_ENGINE_API_KEY"):
@@ -144,15 +159,28 @@ async def proxy(path: str, request: Request):
             content=body, headers=headers), stream=True)
     except Exception:
         await client.aclose()
+        capture.finish(502, b"", error="Upstream connection failed")
+        asyncio.create_task(export_traces(capture))
         raise
 
     async def stream():
+        chunks = []
         try:
             async for chunk in upstream.aiter_bytes():
+                if capture.first_byte_ns is None:
+                    import time
+                    capture.first_byte_ns = time.time_ns()
+                chunks.append(chunk)
                 yield chunk
+        except Exception as exc:
+            capture.error = str(exc)
+            raise
         finally:
             await upstream.aclose()
             await client.aclose()
+            capture.response_headers = dict(upstream.headers)
+            capture.finish(upstream.status_code, b"".join(chunks))
+            asyncio.create_task(export_traces(capture))
 
     return StreamingResponse(stream(), status_code=upstream.status_code,
                              media_type=upstream.headers.get("content-type", "application/json"))

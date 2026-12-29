@@ -52,6 +52,7 @@ async def serve(host: str, port: int, http_port: int) -> None:
     async def call(message: BytesValue, context) -> BytesValue:
         try:
             method, path, headers, body = _request(message)
+            headers["x-taiq-transport"] = "grpc"
             async with httpx.AsyncClient(base_url=origin, timeout=120, trust_env=False) as client:
                 response = await client.request(method, path, headers=headers, content=body)
             return _reply(response.status_code, response.content,
@@ -64,6 +65,7 @@ async def serve(host: str, port: int, http_port: int) -> None:
     async def stream(message: BytesValue, context) -> AsyncIterator[BytesValue]:
         try:
             method, path, headers, body = _request(message)
+            headers["x-taiq-transport"] = "grpc"
             async with httpx.AsyncClient(base_url=origin, timeout=None, trust_env=False) as client:
                 async with client.stream(method, path, headers=headers, content=body) as response:
                     yield _reply(response.status_code, headers={
