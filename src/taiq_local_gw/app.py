@@ -152,7 +152,13 @@ async def proxy(path: str, request: Request):
     elif os.environ.get("TAIQ_FORWARD_CLIENT_TOKEN", "").lower() == "true":
         # Bundled TaIQ inference runtimes validate the same revocable token list.
         headers["authorization"] = request.headers["authorization"]
-    client = httpx.AsyncClient(timeout=120, trust_env=False)
+    # Large self-hosted models may spend several minutes evaluating the prompt
+    # before emitting response headers. Keep health and catalog routes short.
+    inference = path in {"v1/chat/completions", "v1/completions", "v1/responses",
+                         "v1/messages", "api/generate", "api/chat"}
+    timeout = httpx.Timeout(connect=10, read=900 if inference else 120,
+                            write=120, pool=10)
+    client = httpx.AsyncClient(timeout=timeout, trust_env=False)
     try:
         upstream = await client.send(client.build_request(
             request.method, settings["upstream_url"].rstrip("/") + "/" + path,

@@ -28,6 +28,7 @@ def test_token_and_route_enforcement(monkeypatch, tmp_path):
     actual_client = httpx.AsyncClient
 
     def client(*args, **kwargs):
+        assert kwargs["timeout"].read == 900
         def respond(request):
             observed.append((request.url.path, dict(request.headers)))
             return httpx.Response(200, json={"result": "ok"})
